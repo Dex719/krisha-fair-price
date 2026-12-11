@@ -8,10 +8,12 @@ purpose: how listings of Almaty apartments (sale `prodazha` and long-term rent `
 
 ## Two paths that hit krisha
 - Batch sweep (nightly, GitHub Actions): [[code/src/krisha/scraping/rescrape.py]] via [[code/scripts/rescrape.py]] in [[ops/workflows/rescrape]] (sale, morning) and [[ops/workflows/rescrape-rent]] (rent, evening, DB `data/krisha_rent.db`). Default `PoliteClient` (pauses per mode, returns None on failure, raises only `BanDetected`).
+  Since 2026-12-11 the default collector is `--collector map`: the sweep reads `map-ajax` JSON instead of search pages and `/a/show/`. It needs `X-Requested-With: XMLHttpRequest` (without it SafeLine returns 403 even on the map) and gives price, rooms, area, floor/total, address, coords, user_type, photos, `complexId` per advert. Year/building_type/ceiling are inherited by house address from historical detailed rows; apartment-level raw_params are not. `--collector search` keeps the old search+detail path for the day `/a/show/` reopens.
 - User path (web/bot, HF Space): [[code/src/krisha/predict.py]] `user_client()` — 3 attempts, 0.5–1.0 s pauses, 5 s timeout ([[code/src/krisha/predict_gate.py]]), `raise_on_challenge=True` → `SourceUnavailable`/`ChallengeBlocked` → HTTP 503; sticky cookies; session warmed at startup.
 - Legacy: [[code/src/krisha/scraping/crawler.py]] (unsharded, truncated by pagination); [[code/scripts/crawl_complexes.py]] + [[code/src/krisha/scraping/complex_parser.py]] for the ЖК catalog.
 
 ## Sweep pipeline (`sweep()`, in order)
+0. `collector` (`map` default / `search`). In map mode steps 4–7 collapse: every map advert is a full-enough listing, so new ids and `title IS NULL` backlog are upserted right after sighting, with static house fields inherited by `address_title`; no detail quota, no `/a/show/` requests, no raw_params overwrite of already-detailed rows.
 1. `init_db`, price bounds by deal (`db.price_bounds_for`), known ids.
 2. Mode: backlog (detail-less lots) → [[code/src/krisha/scraping/pass_plan.py]] `choose_mode` drain (≥5000) / steady (<3000) with hysteresis; ban streak ≥2 → steady delays. Env `KRISHA_DELAY_MIN/MAX` overrides pauses.
 3. Plan print (`estimate_timings` from `sweep_runs`, `plan_pass`); increment `pass_seq` (separate txn) → rotation offset ([[code/src/krisha/scraping/shard_plan.py]]).

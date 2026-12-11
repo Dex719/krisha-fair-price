@@ -89,6 +89,9 @@ DISTRICT_RU = {
     "Nauryzbayskiy_r-n": "Наурызбайский",
     "Turksibskiy_r-n": "Турксибский",
 }
+# Обратный маппинг для карты: шард называется по-русски («Алатауский 1к»),
+# а в listings.district лежит транслит krisha («Alatauskiy_r-n»).
+DISTRICT_TRANSLIT = {ru: translit for translit, ru in DISTRICT_RU.items()}
 
 
 def listing_shard_label(district: str | None, rooms: int | None) -> str | None:
