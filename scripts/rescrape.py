@@ -66,6 +66,14 @@ def main() -> None:
         "только круговой обход, как раньше",
     )
     parser.add_argument(
+        "--collector",
+        choices=["map", "search"],
+        default="map",
+        help="map (дефолт): выдача и детали из map-ajax, /a/show/ не трогаем. "
+        "search — старый путь через страницы выдачи и детальные страницы "
+        "(оставлен на случай, если krisha откроет /a/show/)",
+    )
+    parser.add_argument(
         "--deal",
         choices=["prodazha", "arenda"],
         default="prodazha",
@@ -111,6 +119,7 @@ def main() -> None:
         time_budget_min=args.time_budget_min,
         mode=args.mode,
         fresh_share=args.fresh_share,
+        collector=args.collector,
     )
 
     if args.summary_json:

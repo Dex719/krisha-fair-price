@@ -29,6 +29,7 @@ from krisha.config import (
     ALMATY_DISTRICT_SLUGS,
     BASE_URL,
     DATA_DIR,
+    DISTRICT_TRANSLIT,
     REQUEST_DELAY_RANGE,
     ROOM_SHARDS,
 )
@@ -62,6 +63,11 @@ from krisha.db import (
     zero_quota_streak,
 )
 from krisha.monitoring import ADMIN_CHAT_ENV
+from krisha.scraping.card_parser import (
+    build_address_lookup,
+    inherit_static,
+    parse_map_adverts,
+)
 from krisha.scraping.client import BanDetected, PoliteClient
 from krisha.scraping.detail_parser import parse_detail
 from krisha.scraping.listing_parser import has_next_page, parse_listing_prices
@@ -320,6 +326,85 @@ def shard_urls(deal: str = "prodazha") -> list[tuple[str, str]]:
     return shards
 
 
+def map_shard_urls(deal: str = "prodazha") -> list[tuple[str, str]]:
+    """Те же 32 шарда «район × комнаты», но из map-ajax (см. card_parser).
+
+    Фильтры работают на карте так же, как в выдаче: живой Алматы целиком
+    упирается в пагинационный кап 1000 страниц, а шард — максимум ~200.
+    """
+    shards: list[tuple[str, str]] = []
+    prefix = f"{BASE_URL}/a/ajax-map-list/map/{deal}/kvartiry"
+    for district, slug in ALMATY_DISTRICT_SLUGS.items():
+        for rooms, values in ROOM_SHARDS.items():
+            query = "&".join(f"das[live.rooms][]={v}" for v in values)
+            shards.append((f"{district} {rooms}", f"{prefix}/{slug}/?{query}"))
+    return shards
+
+
+def _map_headers(deal: str) -> dict[str, str]:
+    """Без XHR-заголовка SafeLine отдаёт 403 даже на карту (проба 2026-12-11)."""
+    return {
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json",
+        "Referer": f"{BASE_URL}/map/{deal}/kvartiry/almaty/",
+    }
+
+
+def _sweep_map_shard(
+    client: PoliteClient,
+    label: str,
+    base_url: str,
+    max_pages: int,
+    headers: dict[str, str],
+    district: str | None,
+    complex_names: dict[int, str],
+) -> tuple[dict[int, dict], bool, BanDetected | None, int]:
+    """Обходит map-ajax одного шарда: ({id: listing}, покрыт_ли, бан, страниц).
+
+    Семантика покрытия та же, что у _sweep_shard: пустая первая страница,
+    битый JSON, сетевой сбой или обрыв по max_pages — не покрытие (delist и
+    сток по шарду в этом проходе запрещены). Частично загруженные страницы
+    сохраняются: их id честно увидены.
+    """
+    found: dict[int, dict] = {}
+    pages_done = 0
+    for page in range(1, max_pages + 1):
+        url = base_url if page == 1 else f"{base_url}&page={page}"
+        try:
+            body = client.get(url, headers=headers)
+        except BanDetected as exc:
+            return found, False, exc, pages_done
+        pages_done += 1
+        if body is None:
+            logger.error("Шард «%s»: карта, стр. %s не загрузилась — стоп шарда", label, page)
+            return found, False, None, pages_done
+        try:
+            payload = json.loads(body)
+        except (TypeError, json.JSONDecodeError):
+            logger.error("Шард «%s»: карта, стр. %s — не JSON — стоп шарда", label, page)
+            return found, False, None, pages_done
+        page_listings = parse_map_adverts(
+            payload, district=district, complex_names=complex_names
+        )
+        if page == 1 and not page_listings:
+            logger.warning(
+                "Шард «%s»: 0 валидных id на первой странице карты — шард не покрыт",
+                label,
+            )
+            return found, False, None, pages_done
+        found.update(page_listings)
+        if not has_next_page(payload.get("pager") or "", page):
+            break
+    else:
+        logger.error(
+            "Шард «%s»: карта глубже max_pages=%s — покрытие неполное, delist запрещён",
+            label, max_pages,
+        )
+        return found, False, None, pages_done
+    logger.info("Шард «%s»: %s объявлений в map-выдаче", label, len(found))
+    return found, True, None, pages_done
+
+
 def _sweep_shard(
     client: PoliteClient,
     label: str,
@@ -401,8 +486,21 @@ def sweep(
     time_budget_min: float = DEFAULT_TIME_BUDGET_MIN,
     mode: str = "auto",
     fresh_share: float = DEFAULT_FRESH_SHARE,
+    collector: str = "search",
 ) -> dict:
     """Один проход рескрейпа по всем шардам. Возвращает счётчики для лога/отчёта.
+
+    collector="map" (рабочий режим с 2026-12-11): выдача и «детали» берутся
+    из map-ajax (`/a/ajax-map-list/`), без единого запроса к `/a/show/`.
+    Карточка карты содержит цену, комнаты, площадь, этаж/этажность, адрес,
+    координаты, тип продавца, фото и `complexId`; год дома/тип/потолки
+    наследуются по адресу из исторических детальных строк. Квоты докачки
+    деталей в этом режиме не нужны: каждый найденный id заполняется сразу
+    (новые и backlog, у которых `title IS NULL`); уже детальные строки не
+    перезаписываются, чтобы не потерять исторические raw_params (ремонт,
+    мебель, санузел).
+    collector="search" — прежний путь через страницы выдачи и `/a/show/`,
+    оставлен на случай, если krisha откроет детальные страницы.
 
     max_pages — лимит страниц НА ОДИН шард (самый большой шард ~4к объявлений
     ≈ 200 страниц, так что 250 хватает с запасом).
@@ -488,6 +586,11 @@ def sweep(
     eff_stale_days = (
         preset.refresh_stale_days if refresh_stale_days is None else refresh_stale_days
     )
+    card_mode = collector == "map"
+    if card_mode:
+        # Карточка карты — и выдача, и детали одновременно: квота запросов
+        # на /a/show/ не нужна, все найденные id заполняются на месте.
+        want_new = want_refresh = 0
     # Паузы: явный env-оверрайд (KRISHA_DELAY_MIN/MAX — их выставляет воркфлоу
     # или оператор ручного прогона) побеждает пресет; иначе — паузы режима.
     # Пустая строка (плейсхолдер input'а воркфлоу без значения) — НЕ оверрайд.
@@ -643,7 +746,22 @@ def sweep(
         return _now() >= deadline
 
     with PoliteClient(delay_range=delay_range) as client:
-        shards = shard_urls(deal)
+        shards = map_shard_urls(deal) if card_mode else shard_urls(deal)
+        # card_mode: имена ЖК для complex_name и доноры статики дома — оба
+        # словаря из локальной базы, запросов к krisha не добавляют.
+        complex_names: dict[int, str] = {}
+        address_lookup: dict[str, dict] = {}
+        map_headers = _map_headers(deal) if card_mode else {}
+        if card_mode:
+            with get_conn(db_path) as conn:
+                complex_names = {
+                    r[0]: r[1]
+                    for r in conn.execute(
+                        "SELECT id, name FROM complexes WHERE name IS NOT NULL"
+                    )
+                }
+            address_lookup = build_address_lookup(db_path)
+        card_listings: dict[int, dict] = {}
         # issue #166: порядок обхода ротируется между запусками. Смещение
         # считается от монотонного номера прохода (счётчик в sweep_state)
         # шагом, взаимно простым с числом шардов (shard_plan.rotation_offset):
@@ -683,9 +801,19 @@ def sweep(
                     time_budget_min, len(remaining),
                 )
                 break
-            shard_ids, covered, ban_exc, shard_pages = _sweep_shard(
-                client, label, base_url, max_pages
-            )
+            shard_listings: dict[int, dict] = {}
+            if card_mode:
+                district = label.rsplit(" ", 1)[0]
+                shard_listings, covered, ban_exc, shard_pages = _sweep_map_shard(
+                    client, label, base_url, max_pages, map_headers,
+                    DISTRICT_TRANSLIT.get(district), complex_names,
+                )
+                shard_ids = {lid: lst.get("price") for lid, lst in shard_listings.items()}
+                card_listings.update(shard_listings)
+            else:
+                shard_ids, covered, ban_exc, shard_pages = _sweep_shard(
+                    client, label, base_url, max_pages
+                )
             search_pages += shard_pages
             if not covered:
                 failed_shards.append(label)
@@ -724,6 +852,35 @@ def sweep(
             record_sighting(
                 lid, f"https://krisha.kz/a/show/{lid}", found[lid], db_path,
                 price_bounds=bounds,
+            )
+
+        # card_mode: карточка уже содержит «детали» — заполняем новые id и
+        # backlog (title IS NULL) сразу, без запросов. Уже детальные строки
+        # НЕ трогаем: их raw_params (ремонт/мебель/санузел) не должны быть
+        # затёрты куцым карточным raw_params (UPSERT_SQL перезаписывает его
+        # всегда). Цена и last_seen знакомых лотов обновляются ниже штатным
+        # путём known_seen.
+        new_count = 0
+        queue_after_map: int | None = None
+        if card_mode:
+            new_ids_set = set(new_ids)
+            with get_conn(db_path) as conn:
+                backlog_ids = {
+                    r[0] for r in conn.execute(
+                        "SELECT id FROM listings WHERE title IS NULL"
+                    )
+                }
+            for lid, listing in card_listings.items():
+                if lid not in new_ids_set and lid not in backlog_ids:
+                    continue
+                inherit_static(listing, address_lookup)
+                upsert_listing(listing, db_path, price_bounds=bounds)
+                new_count += 1
+            with get_conn(db_path) as conn:
+                queue_after_map = shard_backlog_count(conn)
+            logger.info(
+                "Карта: заполнено карточек %s (из них новых %s), backlog %s → %s",
+                new_count, len(new_ids), len(backlog_ids), queue_after_map,
             )
 
         # Очередь detail fetch — лоты с сайтингом, но без деталей
@@ -889,8 +1046,9 @@ def sweep(
             # Диагностические строки sweep_shard_stats (pass_cap=0) серии
             # не портят: zero_quota_streak их пропускает.
             logger.info(
-                "Потолок докачки 0 (диагностический проход) — квоты не "
-                "раздаются, заморозка шардов не считается"
+                "Потолок докачки 0 (%s) — квоты не раздаются, заморозка "
+                "шардов не считается",
+                "режим карты: детали не нужны" if card_mode else "диагностический проход",
             )
         else:
             with get_conn(db_path) as conn:
@@ -911,7 +1069,6 @@ def sweep(
                 STARVED_SHARD_STREAK,
                 ", ".join(starved_shards),
             )
-        new_count = 0
         stop_details = banned  # бан на выдаче — детали не качаем вовсе
         # Инцидент 2026-11-02: на деталях серия «только SafeLine» — тоже бан.
         # Включаем порог ТОЛЬКО здесь: на выдаче одиночные челленджи лечатся
@@ -993,7 +1150,12 @@ def sweep(
                     p["backlog_before"] - p["fetched"],
                     ", курсор с головы" if p["wrapped"] else "",
                 )
-        queue_size_after = queue_size_before - new_count
+        # В режиме карты очередь считается по базе после заполнения, а не
+        # арифметикой: часть «новых» могла быть уже заполнена выше.
+        queue_size_after = (
+            queue_after_map if queue_after_map is not None
+            else queue_size_before - new_count
+        )
         cursor_updates = {
             p["shard"]: p["last_ok"] for p in plan if p["last_ok"] is not None
         }
@@ -1339,6 +1501,9 @@ def sweep(
         "discovered_new": len(new_ids),
         "details_fetched": new_count,
         "new_listings": new_count,  # legacy-ключ: старые summary-JSON и тесты
+        # Провенанс прохода: map-карточки или старый путь /a/show/.
+        "collector": collector,
+        "cards_filled": new_count if card_mode else 0,
         "price_changes": price_changes,
         "delisted": delisted_count,
         "failed_shards": failed_shards,

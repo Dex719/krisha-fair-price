@@ -248,8 +248,13 @@ class PoliteClient:
             except Exception:  # noqa: BLE001 — телеметрия не должна ломать скрейп
                 logger.debug("on_attempt: хук упал", exc_info=True)
 
-    def get(self, url: str) -> str | None:
+    def get(self, url: str, headers: dict[str, str] | None = None) -> str | None:
         """GET с паузой и ретраями. Возвращает HTML или None при неудаче.
+
+        headers — дополнительные заголовки ТОЛЬКО этого запроса. Нужны
+        map-эндпоинту: без `X-Requested-With: XMLHttpRequest` SafeLine отдаёт
+        403 на датацентровых IP (проверено из GitHub Actions 2026-12-11),
+        с ним — 200 JSON.
 
         Поднимает `BanDetected`, если этот URL и предыдущие подряд (см.
         `ban_streak_threshold`) отдали 403 на КАЖДОЙ попытке — см. класс.
@@ -275,7 +280,13 @@ class PoliteClient:
             started = time.monotonic()
             attempts_done += 1
             try:
-                resp = self._client.get(url)
+                # headers=None — старый путь без лишнего kwargs: тестовые
+                # двойники сессии принимают только url.
+                resp = (
+                    self._client.get(url)
+                    if headers is None
+                    else self._client.get(url, headers=headers)
+                )
                 self._latencies.append((time.monotonic() - started) * 1000)
                 safeline = looks_like_challenge(resp.text)
                 # Челлендж проверяем ПЕРВЫМ: SafeLine отдаёт свою страницу и
