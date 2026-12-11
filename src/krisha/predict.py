@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from collections.abc import Callable
 from datetime import date
 from functools import lru_cache
@@ -844,6 +845,18 @@ def db_fallback_sql(deal: str) -> str:
     return " AND ".join(f"{col} IS NOT NULL" for col in db_fallback_fields(deal))
 
 
+# Предохранитель живой загрузки: после отказа источника (SafeLine, блок,
+# таймауты) новые id отказывают сразу, без сетевой попытки. Свой у каждого
+# uvicorn-воркера — это нормально: худший случай — одна лишняя попытка на воркер.
+SOURCE_DOWN_TTL_S = 600.0
+_source_down_until = 0.0
+
+
+def _mark_source_down() -> None:
+    global _source_down_until
+    _source_down_until = time.monotonic() + SOURCE_DOWN_TTL_S
+
+
 def _db_row(db_path: Path, listing_id: int) -> dict[str, Any] | None:
     # Нет файла — не создаём на его месте пустую базу (sqlite3.connect создаёт).
     if not Path(db_path).exists():
@@ -932,6 +945,21 @@ def predict_from_url(
     # http://169.254.169.254/krisha.kz/a/show/1 — подстрока пройдёт проверку).
     # Берём только id и собираем канонический адрес сами, как в боте.
     url = KRISHA_SHOW_BASE + match.group(1)
+    listing_id = int(match.group(1))
+    # С 2026-11-02 /a/show/ закрыт SafeLine'ом: живая попытка стоила ~7.5 с и
+    # заканчивалась отказом, а строка в базе отвечает за 0.2–1 с. Поэтому
+    # сначала база, живая загрузка — только для id, которых в базе нет.
+    # Цена в базе свежая на last_seen (сбор с карты обновляет её каждую ночь),
+    # ответ помечен source="db" + data_as_of.
+    result = predict_from_db(listing_id)
+    if result is not None:
+        return result
+    # Источник только что отказал — не ждём его снова ~7 с на каждый новый id.
+    if time.monotonic() < _source_down_until:
+        raise SourceUnavailable(
+            "Источник недавно отказал — живую загрузку пропускаем "
+            f"(повтор через {SOURCE_DOWN_TTL_S:.0f} с после отказа)"
+        )
     # Короткий бюджет: это пользовательский запрос, а не краулер. Мало
     # ограничить ретраи (403/429 отдаются быстро) — нужен и короткий сетевой
     # таймаут: на ПОВИСШЕМ коннекте два ретрая по REQUEST_TIMEOUT=30 с давали
@@ -942,12 +970,10 @@ def predict_from_url(
         with user_client(timeout=timeout, on_attempt=on_attempt) as client:
             html = client.get(url)
     except SourceUnavailable:
-        # Источник не отдал страницу (SafeLine, блок, таймауты) — оцениваем по
-        # своей базе, если там есть всё нужное модели; иначе — отказ, как раньше.
-        result = predict_from_db(int(match.group(1)))
-        if result is None:
-            raise
-        return result
+        # Строки в базе нет (проверили выше) — отказ, как раньше; следующие
+        # новые id в ближайшие SOURCE_DOWN_TTL_S секунд отказывают сразу.
+        _mark_source_down()
+        raise
     if html is None:
         # С raise_on_challenge любой отказ источника поднимает SourceUnavailable,
         # так что None здесь значит ровно одно — 404: объявления нет.

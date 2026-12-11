@@ -80,6 +80,11 @@ def _clear_api_caches():
     # Кэш предикта и негативный кэш переехали в общую калитку (predict_gate):
     # её же используют веб и бот, значит и чистить надо там.
     predict_gate.clear()
+    # Предохранитель живой загрузки (predict._source_down_until) — тоже модульный:
+    # отказ источника в одном тесте не должен отключать сеть соседям.
+    from krisha import predict as predict_mod
+
+    predict_mod._source_down_until = 0.0
     metrics.reset()
     # Счётчик rate-limit тоже общий: у TestClient один «IP» на все тесты, и
     # без сброса пятнадцатый запрос ЛЮБОГО теста получал 429 из-за соседей.
@@ -93,6 +98,11 @@ def _clear_api_caches():
     for cache in caches:
         cache.clear()
     predict_gate.clear()
+    # Предохранитель живой загрузки (predict._source_down_until) — тоже модульный:
+    # отказ источника в одном тесте не должен отключать сеть соседям.
+    from krisha import predict as predict_mod
+
+    predict_mod._source_down_until = 0.0
     metrics.reset()
     app_module._rate.clear()
     bot.reset_rate_limits()

@@ -143,7 +143,11 @@ jobs:
           GH_TOKEN: ${{ secrets.KRISHA_DB_TOKEN }}
         run: |
           set -euo pipefail
-          sqlite3 data/krisha_rent.db "VACUUM;" || true
+          # VACUUM только по воскресеньям: freelist пуст, ночной VACUUM лишь
+          # переписывал файл целиком. В остальные дни — сбросить WAL в файл
+          # (gzip берёт только основной файл) и обновить статистику планировщика.
+          if [ "$(date -u +%u)" = 7 ]; then sqlite3 data/krisha_rent.db "VACUUM;" || true; fi
+          sqlite3 data/krisha_rent.db "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;" || true
           gzip -9 -c data/krisha_rent.db > /tmp/krisha_rent.db.gz
           sha256sum /tmp/krisha_rent.db.gz | cut -d' ' -f1 > /tmp/krisha_rent.db.gz.sha256
           # Временное имя → сверка sha256 → подмена (аудит 24.10, см. rescrape.yml)

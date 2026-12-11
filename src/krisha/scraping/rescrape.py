@@ -848,11 +848,14 @@ def sweep(
         # без похода на детальную страницу); полный detail fetch остаётся
         # отдельной лимитированной очередью.
         new_ids = [lid for lid in found if lid not in seen_in_db]
-        for lid in new_ids:
-            record_sighting(
-                lid, f"https://krisha.kz/a/show/{lid}", found[lid], db_path,
-                price_bounds=bounds,
-            )
+        # Одно соединение на все сайтинги (и ниже — на все карточки): своё
+        # соединение на id стоило ~12 мс против ~1 мс на общем.
+        with get_conn(db_path) as conn:
+            for lid in new_ids:
+                record_sighting(
+                    lid, f"https://krisha.kz/a/show/{lid}", found[lid], db_path,
+                    price_bounds=bounds, conn=conn,
+                )
 
         # card_mode: карточка уже содержит «детали» — заполняем новые id и
         # backlog (title IS NULL) сразу, без запросов. Уже детальные строки
@@ -870,13 +873,14 @@ def sweep(
                         "SELECT id FROM listings WHERE title IS NULL"
                     )
                 }
-            for lid, listing in card_listings.items():
-                if lid not in new_ids_set and lid not in backlog_ids:
-                    continue
-                inherit_static(listing, address_lookup)
-                upsert_listing(listing, db_path, price_bounds=bounds)
-                new_count += 1
             with get_conn(db_path) as conn:
+                for lid, listing in card_listings.items():
+                    if lid not in new_ids_set and lid not in backlog_ids:
+                        continue
+                    inherit_static(listing, address_lookup)
+                    upsert_listing(listing, db_path, conn=conn, price_bounds=bounds)
+                    new_count += 1
+                conn.commit()
                 queue_after_map = shard_backlog_count(conn)
             logger.info(
                 "Карта: заполнено карточек %s (из них новых %s), backlog %s → %s",
@@ -1246,12 +1250,13 @@ def sweep(
     price_changes = 0
     known_seen = [lid for lid in found if lid in seen_in_db]
     with get_conn(db_path) as conn:
+        # Одним UPDATE на всех знакомых (~47k): по строке было 0.8 с, так 0.24 с.
+        conn.execute(
+            "UPDATE listings SET last_seen = datetime('now'), is_active = 1, "
+            "delisted_at = NULL WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(known_seen),),
+        )
         for lid in known_seen:
-            conn.execute(
-                "UPDATE listings SET last_seen = datetime('now'), is_active = 1, "
-                "delisted_at = NULL WHERE id = ?",
-                (lid,),
-            )
             price = found[lid]
             if price is None:
                 continue
