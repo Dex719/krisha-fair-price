@@ -51,6 +51,22 @@ def parse_listing_prices(html: str) -> dict[int, int | None]:
     return out
 
 
+# Класс кнопки «дальше» в пагинаторе: атрибут class целиком, чтобы видеть
+# соседний модификатор --disabled.
+_NEXT_BTN_CLASS_RE = re.compile(r'class\s*=\s*["\']([^"\']*paginator__btn--next[^"\']*)["\']')
+
+
+def map_pager_has_next(pager: str) -> bool:
+    """Есть ли следующая страница в пагинаторе map-ajax (поле ``pager``, ~1 КБ).
+
+    Тот же критерий, что у has_next_page (активная, не disabled кнопка
+    ``.paginator__btn--next``), но без BeautifulSoup: за ночь пагинатор карты
+    разбирается ~2600 раз. ``<link rel="next">`` в этом фрагменте не бывает —
+    это не страница, а кусок разметки из JSON.
+    """
+    return any("disabled" not in cls for cls in _NEXT_BTN_CLASS_RE.findall(pager or ""))
+
+
 def has_next_page(html: str, current_page: int) -> bool:
     """Есть ли следующая страница — по структурному пагинатору, не по подстроке.
 

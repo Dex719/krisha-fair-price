@@ -24,7 +24,7 @@ purpose: nightly sharded scrape of krisha.kz SALE listings → update SQLite →
 7. `Restart Space` (continue-on-error, 5 min) — `curl -X POST https://huggingface.co/api/spaces/Dex719/krisha-fair-price/restart` with `HF_TOKEN`; skipped if secret empty. Space re-downloads DB on boot.
 8. `Snapshot release` (continue-on-error) — [[code/scripts/publish_snapshot.py]] `--asset-name krisha.db.gz --label "Продажа" --rotate-keep-days 14` → release `snapshot-YYYY-MM-DD` (Sunday snapshots kept forever).
 9. `Alerts` (id alerts, always, continue-on-error, 15 min) — `python -m krisha.subscriptions --pull` (state from krisha-db), `python -m krisha.db_release --models`, `python scripts/send_alerts.py` (subscriber alerts, channel top-5, /track, morning admin report). [[code/src/krisha/subscriptions.py]], [[code/scripts/send_alerts.py]]
-10. `Upload DB again (вердикты алертов)` (always && upload_db ok && alerts ok, 10 min) — re-upload DB because alerts write verdicts to `predictions` table (issue #128).
+10. `Save alert verdicts` (always && download_db ok, 5 min) — alerts write verdicts to `predictions` (issue #128) after the DB upload; since 2026-12 they go out as `predictions_delta.json` (7-day window, `krisha.predictions_delta`) instead of a second 162 MB upload. Step `Restore alert verdicts` (before Rescrape) imports it idempotently, so they ride the next night's first upload.
 
 ## Secrets / vars (names only)
 `KRISHA_DB_TOKEN` (also passed as `GH_TOKEN` for gh/release_upload), `HF_TOKEN`, `TELEGRAM_BOT_TOKEN`, `STATE_ENCRYPTION_KEY`, `TG_CHANNEL_ID`, `TG_ADMIN_CHAT_ID`.
