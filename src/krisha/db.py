@@ -879,6 +879,7 @@ def record_sighting(
     price: int | None,
     db_path: Path | str = DB_PATH,
     price_bounds: tuple[int, int] | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> None:
     """Дешёвая запись «видели лот в выдаче» — без похода на детальную страницу.
 
@@ -889,8 +890,11 @@ def record_sighting(
     (этот вызов), а полный detail fetch остаётся отдельной лимитированной
     очередью, приоритет которой — самые старые ещё не докачанные лоты
     (`title IS NULL` — сентинел «сайтинг без детали», см. sweep()).
+
+    conn — общее соединение рескрейпа (2026-12): своё соединение на каждый id
+    стоило ~12 мс (PRAGMA + коммит), общее — ~1 мс.
     """
-    with get_conn(db_path) as conn:
+    with use_conn(conn, db_path) as conn:
         # issue #103: тот же data-contract, что и на пути upsert_listing.
         # Раньше его здесь не было вовсе — мусорная цена карточки для НОВОГО
         # id спокойно ложилась и в listings.price, и в price_history (для

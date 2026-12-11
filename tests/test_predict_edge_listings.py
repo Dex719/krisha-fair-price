@@ -55,9 +55,13 @@ def test_log_price_is_unchanged_for_numeric_prices():
     assert frame["log_price"].iloc[0] == pytest.approx(np.log1p(50_000_000))
 
 
-def test_404_from_krisha_is_listing_not_found(monkeypatch):
+def test_404_from_krisha_is_listing_not_found(monkeypatch, tmp_path):
     """AC-2.1: на пользовательском пути None из PoliteClient значит ровно 404."""
     from krisha import predict as predict_mod
+
+    # Лота в базе нет: с 2026-12 оценка сначала ищет строку в базе.
+    monkeypatch.setattr(predict_mod, "DB_PATH", tmp_path / "krisha.db")
+    monkeypatch.setattr(predict_mod, "RENT_DB_PATH", tmp_path / "krisha_rent.db")
 
     real_client = httpx.Client
     transport = httpx.MockTransport(lambda request: httpx.Response(404, text="Not Found"))

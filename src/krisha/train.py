@@ -10,6 +10,7 @@
 
 import json
 import logging
+import os
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -114,9 +115,44 @@ def _filter_stale_and_out_of_area(
     return df.reset_index(drop=True)
 
 
+def _card_rows_included() -> bool:
+    """Брать ли в обучение строки, собранные с карты (raw_params._source="card").
+
+    С 2026-12-11 (PR #249) новые лоты приходят с карты: у них нет ремонта,
+    мебели, санузла, парковки, балкона (35–50% NaN против детальных строк), а
+    провенанс в raw_params обучение раньше не видело. Пока нет сравнения
+    «детальные + карточные» против «только детальные» по гейту, по умолчанию
+    карточные строки исключены — и из обучения, и из выборки гейта.
+    KRISHA_TRAIN_CARD_ROWS=1 включает их (для сравнительного прогона).
+    """
+    return os.environ.get("KRISHA_TRAIN_CARD_ROWS", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _drop_card_rows(df: pd.DataFrame) -> pd.DataFrame:
+    if "raw_params" not in df.columns or _card_rows_included():
+        return df
+
+    def _is_card(raw: Any) -> bool:
+        if not isinstance(raw, str) or '"_source"' not in raw:
+            return False
+        try:
+            return json.loads(raw).get("_source") == "card"
+        except (ValueError, AttributeError):
+            return False
+
+    mask = df["raw_params"].map(_is_card)
+    dropped = int(mask.sum())
+    if dropped:
+        logger.info(
+            "Исключено %s карточных строк (KRISHA_TRAIN_CARD_ROWS не задан) из train", dropped
+        )
+    return df[~mask].reset_index(drop=True)
+
+
 def load_dataset(db_path=DB_PATH) -> pd.DataFrame:
     with sqlite3.connect(db_path) as conn:
         df = pd.read_sql("SELECT * FROM listings", conn)
+    df = _drop_card_rows(df)
     # issue #117 (доп. по итогам аудитов): predict_from_url делает upsert с
     # любым id с krisha.kz — включая другие города, без валидации города/типа
     # сделки. Один пользователь, проверяющий квартиры в Астане, портит

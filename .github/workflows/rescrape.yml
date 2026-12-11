@@ -155,7 +155,11 @@ jobs:
           GH_TOKEN: ${{ secrets.KRISHA_DB_TOKEN }}
         run: |
           set -euo pipefail
-          sqlite3 data/krisha.db "VACUUM;" || true
+          # VACUUM только по воскресеньям: freelist пуст, ночной VACUUM лишь
+          # переписывал файл целиком. В остальные дни — сбросить WAL в файл
+          # (gzip берёт только основной файл) и обновить статистику планировщика.
+          if [ "$(date -u +%u)" = 7 ]; then sqlite3 data/krisha.db "VACUUM;" || true; fi
+          sqlite3 data/krisha.db "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;" || true
           gzip -9 -c data/krisha.db > /tmp/krisha.db.gz
           # Контрольная сумма рядом с базой: db_release проверяет её при скачивании
           sha256sum /tmp/krisha.db.gz | cut -d' ' -f1 > /tmp/krisha.db.gz.sha256
@@ -237,7 +241,8 @@ jobs:
           GH_TOKEN: ${{ secrets.KRISHA_DB_TOKEN }}
         run: |
           set -euo pipefail
-          sqlite3 data/krisha.db "VACUUM;" || true
+          # VACUUM — только в первой заливке (по воскресеньям); здесь — сбросить WAL.
+          sqlite3 data/krisha.db "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;" || true
           gzip -9 -c data/krisha.db > /tmp/krisha.db.gz
           sha256sum /tmp/krisha.db.gz | cut -d' ' -f1 > /tmp/krisha.db.gz.sha256
           python scripts/release_upload.py --repo "$KRISHA_DATA_REPO" --tag db-latest \

@@ -437,3 +437,39 @@ def test_site_card_renders_db_source_line():
     assert "r.source === 'db'" in html
     assert "Оценка по нашим данным" in html and NOTE in html
     assert "r.data_as_of" in html
+
+
+# --- 2026-12: сначала база, потом живая загрузка ---------------------------
+
+
+def test_row_in_db_answers_without_network(_tmp_dbs, monkeypatch):
+    """Строка есть — в источник не ходим вовсе (он закрыт, попытка стоила ~7.5 с)."""
+    sale, _ = _tmp_dbs
+    _seed(sale, SALE_ROW)
+    client = _Client(page=FIXTURE.read_text(encoding="utf-8"))
+    monkeypatch.setattr(predict_mod, "user_client", client)
+    _fake_card(monkeypatch)
+
+    result = predict_mod.predict_from_url(URL)
+
+    assert result["source"] == "db"
+    assert client.calls == 0
+
+
+def test_source_failure_short_circuits_next_new_ids(_tmp_dbs, monkeypatch):
+    """После отказа источника новые id отказывают сразу, без сетевой попытки."""
+    client = _blocked(monkeypatch)
+    _fake_card(monkeypatch)
+
+    with pytest.raises(ChallengeBlocked):
+        predict_mod.predict_from_url(URL)
+    assert client.calls == 1
+    with pytest.raises(predict_mod.SourceUnavailable, match="недавно отказал"):
+        predict_mod.predict_from_url("https://krisha.kz/a/show/1017074247")
+    assert client.calls == 1
+
+    # Окно истекло — снова пробуем источник.
+    monkeypatch.setattr(predict_mod, "_source_down_until", 0.0)
+    with pytest.raises(ChallengeBlocked):
+        predict_mod.predict_from_url("https://krisha.kz/a/show/1017074248")
+    assert client.calls == 2

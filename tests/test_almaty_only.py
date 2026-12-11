@@ -44,9 +44,14 @@ def test_is_almaty(listing, expected):
     assert is_almaty(listing) is expected
 
 
-def test_predict_from_url_refuses_other_city_before_db(monkeypatch):
+def test_predict_from_url_refuses_other_city_before_db(monkeypatch, tmp_path):
     """Отказ — до оценки и до записи в базу."""
     from krisha import predict as predict_mod
+
+    # Лота в базе нет (базы — во временной папке, файлов нет): с 2026-12 оценка
+    # сначала ищет строку в базе и до живой загрузки доходит только без неё.
+    monkeypatch.setattr(predict_mod, "DB_PATH", tmp_path / "krisha.db")
+    monkeypatch.setattr(predict_mod, "RENT_DB_PATH", tmp_path / "krisha_rent.db")
 
     html = FIXTURE.read_text(encoding="utf-8").replace('"city":"Almaty"', '"city":"Astana"')
     assert '"city":"Astana"' in html
