@@ -17,7 +17,7 @@ purpose: post-rescrape Telegram fan-out: good-deal alerts to subscribers, `/trac
 ## Depends on
 - [[code/src/krisha/alerts.py]] (`find_good_deals`, `format_alert`, `match_filters`, `send_alerts`, `_Pacer`, `deliver`, `AlertsPricingFailed`), [[code/src/krisha/subscriptions.py]] (`load_subscriptions`, `_alert_admin`), [[code/src/krisha/tracking.py]] (`check_tracked_updates`), [[code/src/krisha/bot.py]] (`mask_chat_id`), [[code/src/krisha/config.py]], [[code/src/krisha/channel.py]], [[code/src/krisha/report.py]], [[code/src/krisha/usage.py]], [[code/src/krisha/daily_report.py]]
 ## Used by
-- [[ops/workflows/rescrape]] — step "Alerts" (timeout 15, continue-on-error, after DB upload/restart/snapshot), then "Upload DB again" (predictions written by alerts)
+- [[ops/workflows/rescrape]] — step "Alerts" (timeout 15, continue-on-error, after DB upload/restart/snapshot), then "Save alert verdicts" (predictions → predictions_delta.json, imported by the next pass)
 - [[ops/workflows/rescrape-rent]] — `send_alerts.py --deal arenda`
 - tests `tests/test_send_alerts.py`, `tests/test_send_alerts_rent.py`
 ## Data / env

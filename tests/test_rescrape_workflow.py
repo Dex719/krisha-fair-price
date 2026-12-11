@@ -54,14 +54,19 @@ def test_alerts_download_models_before_pricing():
     assert alerts["env"].get("KRISHA_DB_TOKEN"), "приватный релиз качается только с токеном"
 
 
-def test_second_upload_only_after_successful_first_upload_and_alerts():
+def test_alert_verdicts_saved_after_alerts_and_restored_before_the_pass():
+    """2026-12: вместо второй заливки базы — маленький JSON с вердиктами."""
     steps = _job()["steps"]
-    again_at = _index(steps, "Upload DB again")
-    condition = steps[again_at]["if"]
-
-    assert again_at > _index(steps, "Alerts")
-    assert "steps.upload_db.outcome == 'success'" in condition
-    assert "steps.alerts.outcome == 'success'" in condition
+    save_at = _index(steps, "Save alert verdicts")
+    save = steps[save_at]
+    assert save_at > _index(steps, "Alerts")
+    assert save["if"].startswith("always() && ")
+    assert "steps.download_db.outcome == 'success'" in save["if"]
+    assert "krisha.predictions_delta export" in save["run"]
+    restore_at = _index(steps, "Restore alert verdicts")
+    assert _index(steps, "Download DB") < restore_at < _index(steps, "Rescrape")
+    assert "krisha.predictions_delta pull" in steps[restore_at]["run"]
+    assert not any(str(s.get("name", "")).startswith("Upload DB again") for s in steps)
 
 
 def test_dispatch_inputs_come_through_env_not_expressions_in_run():
@@ -130,7 +135,7 @@ def test_no_workflow_uses_non_atomic_clobber_upload():
 
 def test_db_and_model_uploads_go_through_release_upload():
     expected = {
-        "rescrape.yml": ["Upload DB to release", "Upload DB again", "Save sweep state"],
+        "rescrape.yml": ["Upload DB to release", "Save alert verdicts", "Save sweep state"],
         "rescrape-rent.yml": ["Upload rent DB to release", "Save sweep state"],
         "retrain.yml": ["Publish models release", "Publish rent model release"],
         "backfill-gap-cohort.yml": ["Upload DB to release"],
@@ -145,10 +150,10 @@ def test_db_and_model_uploads_go_through_release_upload():
         assert run.count("--create-title") == 2
 
 
-def test_restart_space_failure_does_not_skip_second_upload():
+def test_restart_space_failure_does_not_skip_saving_verdicts():
     steps = _job()["steps"]
     restart = _named(steps, "Restart Space")
-    again = _named(steps, "Upload DB again")
+    again = _named(steps, "Save alert verdicts")
     assert restart.get("continue-on-error") is True
     assert again["if"].startswith("always() && ")
     assert 0 < again["timeout-minutes"] <= 15
@@ -169,7 +174,7 @@ def test_time_budget_leaves_room_for_uploads():
         if s.get("timeout-minutes")
     )
     assert budget + _named(steps, "Alerts")["timeout-minutes"] + _named(
-        steps, "Upload DB again"
+        steps, "Save alert verdicts"
     )["timeout-minutes"] + 10 < job["timeout-minutes"]
     assert after > 0
 

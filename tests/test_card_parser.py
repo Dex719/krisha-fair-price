@@ -194,3 +194,112 @@ def test_address_key_ignores_landmark_suffix():
     assert address_key("мкр Гажайып") == ""
     assert address_key("Богенбай батыра — Айманова") == ""
     assert address_key(None) == ""
+
+
+# --- 2026-12: правки продавца у уже детальных строк с карточки -------------
+
+
+def _seed_full(db, lid=900001):
+    upsert_listing({
+        "id": lid,
+        "url": f"https://krisha.kz/a/show/{lid}",
+        "title": "детальная",
+        "price": 50_000_000,
+        "rooms": 2,
+        "area": 70.0,
+        "floor": 4,
+        "total_floors": 9,
+        "district": "Bostandykskiy_r-n",
+        "address_title": ADDRESS,
+        "lat": 43.23,
+        "lon": 76.95,
+        "photos_count": 3,
+        "description": "детальное описание",
+        "raw_params": json.dumps({"flat.renovation": "свежий ремонт"}, ensure_ascii=False),
+    }, db)
+
+
+def _row(db, lid=900001):
+    with get_conn(db) as conn:
+        return dict(conn.execute(
+            "SELECT rooms, area, floor, total_floors, lat, lon, photos_count, description, "
+            "raw_params, fingerprint FROM listings WHERE id = ?", (lid,)
+        ).fetchone())
+
+
+def test_sweep_map_refreshes_seller_edits_of_known_rows(tmp_path, monkeypatch):
+    db = tmp_path / "test.db"
+    init_db(db)
+    _seed_full(db)
+    fp_before = _row(db)["fingerprint"]
+    first_url = map_shard_urls()[0][1]
+    # Продавец поправил площадь и этаж; координаты сдвинуты на ~10 м — шум.
+    advert = _advert(square=72, map={"lat": 43.2301, "lon": 76.95})
+    client = FakeMapClient({first_url: json.dumps(_payload([advert]))})
+    monkeypatch.setattr(rescrape, "PoliteClient", lambda **_kw: client)
+
+    stats = sweep(max_pages=1, db_path=db, collector="map")
+
+    row = _row(db)
+    assert (row["area"], row["floor"], row["total_floors"]) == (72.0, 5, 9)
+    assert (row["lat"], row["lon"]) == (43.23, 76.95)  # шум метки не пишем
+    assert row["description"] == "детальное описание"
+    assert json.loads(row["raw_params"]) == {"flat.renovation": "свежий ремонт"}
+    assert row["fingerprint"] != fp_before  # отпечаток дублей пересчитан
+    assert stats["cards_filled"] == 0
+    assert stats["cards_refreshed"] == {"floor": 1, "area": 1, "rows": 1}
+
+
+def test_card_refresh_skips_implausible_values(tmp_path):
+    db = tmp_path / "test.db"
+    init_db(db)
+    _seed_full(db)
+    card = parse_map_adverts(_payload([_advert(
+        title="2-комнатная квартира · 72 м² · 12/9 этаж",  # этаж выше этажности
+        square=3,  # площадь вне диапазона
+        rooms=2,
+        map={"lat": 51.1, "lon": 71.4},  # Астана
+    )]))
+
+    with get_conn(db) as conn:
+        counts = rescrape.refresh_known_from_cards(conn, card)
+
+    assert counts == {}
+    row = _row(db)
+    assert (row["area"], row["floor"], row["lat"]) == (70.0, 4, 43.23)
+
+
+def test_card_refresh_moves_coords_beyond_tolerance(tmp_path):
+    db = tmp_path / "test.db"
+    init_db(db)
+    _seed_full(db)
+    card = parse_map_adverts(_payload([_advert(square=70, map={"lat": 43.24, "lon": 76.95})]))
+    card[900001]["floor"] = 4
+
+    with get_conn(db) as conn:
+        counts = rescrape.refresh_known_from_cards(conn, card)
+
+    assert counts == {"lat": 1, "lon": 1, "rows": 1}
+    assert _row(db)["lat"] == 43.24
+
+
+# --- пагинатор карты без BeautifulSoup -------------------------------------
+
+
+def test_map_pager_has_next_matches_soup_check():
+    from pathlib import Path
+
+    from krisha.scraping.listing_parser import has_next_page, map_pager_has_next
+
+    real = (Path(__file__).parent / "fixtures" / "map_pager_page1.html").read_text(
+        encoding="utf-8"
+    )
+    last = real.replace(
+        'class="paginator__btn paginator__btn--next"',
+        'class="paginator__btn paginator__btn--next paginator__btn--disabled"',
+    )
+    single_quotes = "<a class='paginator__btn paginator__btn--next' href='?page=3'></a>"
+    for pager in (real, last, "", "<nav></nav>", single_quotes):
+        assert map_pager_has_next(pager) == has_next_page(pager, 1), pager[:80]
+    assert map_pager_has_next(real) is True
+    assert map_pager_has_next(last) is False

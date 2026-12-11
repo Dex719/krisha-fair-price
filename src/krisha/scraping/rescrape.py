@@ -21,11 +21,14 @@
 import json
 import logging
 import os
+import sqlite3
 import statistics
 import time
 from pathlib import Path
+from typing import Any
 
 from krisha.config import (
+    ALMATY_BBOX,
     ALMATY_DISTRICT_SLUGS,
     BASE_URL,
     DATA_DIR,
@@ -35,6 +38,7 @@ from krisha.config import (
 )
 from krisha.db import (
     DB_PATH,
+    _coords_approx,
     _record_price_if_changed,
     advance_shard_cursor,
     advance_sweep_pass_seq,
@@ -46,6 +50,7 @@ from krisha.db import (
     known_ids,
     last_known_shard_stock,
     last_sweep_mode,
+    listing_fingerprint,
     price_bounds_for,
     recent_sweep_runs,
     record_consecutive_bans,
@@ -70,7 +75,11 @@ from krisha.scraping.card_parser import (
 )
 from krisha.scraping.client import BanDetected, PoliteClient
 from krisha.scraping.detail_parser import parse_detail
-from krisha.scraping.listing_parser import has_next_page, parse_listing_prices
+from krisha.scraping.listing_parser import (
+    has_next_page,
+    map_pager_has_next,
+    parse_listing_prices,
+)
 from krisha.scraping.pass_plan import (
     BAN_ROLLBACK_STREAK,
     STEADY_MODE,
@@ -393,7 +402,7 @@ def _sweep_map_shard(
             )
             return found, False, None, pages_done
         found.update(page_listings)
-        if not has_next_page(payload.get("pager") or "", page):
+        if not map_pager_has_next(payload.get("pager") or ""):
             break
     else:
         logger.error(
@@ -474,6 +483,108 @@ def _sweep_shard(
         return found, False, None, pages_done
     logger.info("Шард «%s»: %s объявлений в выдаче", label, len(found))
     return found, True, None, pages_done
+
+
+
+# Обновление уже детальных строк с карточки карты (2026-12-11). Раньше правки
+# продавца подтягивала refresh-очередь /a/show/ (issue #102), а она закрыта
+# SafeLine: площадь, этаж, комнаты и координаты живых лотов застывали. Берём
+# только поля, которые карточка отдаёт так же, как детальная страница;
+# raw_params, описание, год и тип дома не трогаем — в карточке их нет.
+# Сверка 11.12 на 19 детальных строках: координаты совпали у 18 из 19 до
+# знака, площадь разошлась у 4 (правки 0.06–8.5 м²), комнаты у 1.
+CARD_REFRESH_INT_FIELDS = ("rooms", "floor", "total_floors", "photos_count")
+CARD_REFRESH_SANE = {
+    "rooms": (1, 20),
+    "floor": (1, 100),
+    "total_floors": (1, 100),
+    "photos_count": (0, 200),
+}
+CARD_AREA_TOL = 0.05  # м²: меньше — шум округления
+CARD_AREA_RANGE = (8.0, 1000.0)
+CARD_COORD_TOL = 0.0005  # ~50 м: меньше — дрожание метки, а не переезд
+
+
+def _in_bbox(lat: Any, lon: Any) -> bool:
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return False
+    return (
+        ALMATY_BBOX["lat_min"] <= lat <= ALMATY_BBOX["lat_max"]
+        and ALMATY_BBOX["lon_min"] <= lon <= ALMATY_BBOX["lon_max"]
+    )
+
+
+def refresh_known_from_cards(conn: sqlite3.Connection, cards: dict[int, dict]) -> dict[str, int]:
+    """Точечный UPDATE изменившихся полей карточки у уже детальных строк.
+
+    Возвращает счётчики: rows — сколько строк обновлено, и по полю — сколько
+    раз оно поменялось. Цену здесь не трогаем: её ведёт known_seen вместе с
+    price_history. Неправдоподобные значения карточки (вне диапазонов, этаж
+    выше этажности, координаты вне Алматы) пропускаются — строка остаётся
+    прежней, это безопаснее, чем записать мусор поверх детальных данных.
+    """
+    counts: dict[str, int] = {}
+    if not cards:
+        return counts
+    rows = conn.execute(
+        "SELECT id, district, rooms, area, floor, total_floors, lat, lon, photos_count "
+        "FROM listings WHERE title IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(cards)),),
+    ).fetchall()
+    for row in rows:
+        cur = dict(row)
+        card = cards[cur["id"]]
+        upd: dict[str, Any] = {}
+        for field in CARD_REFRESH_INT_FIELDS:
+            value = card.get(field)
+            if value is None:
+                continue
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                continue
+            lo, hi = CARD_REFRESH_SANE[field]
+            if lo <= value <= hi and value != cur[field]:
+                upd[field] = value
+        floor = upd.get("floor", cur["floor"])
+        total = upd.get("total_floors", cur["total_floors"])
+        if floor is not None and total is not None and floor > total:
+            upd.pop("floor", None)
+            upd.pop("total_floors", None)
+        area = card.get("area")
+        if area is not None:
+            area = float(area)
+            if CARD_AREA_RANGE[0] <= area <= CARD_AREA_RANGE[1] and (
+                cur["area"] is None or abs(area - float(cur["area"])) > CARD_AREA_TOL
+            ):
+                upd["area"] = area
+        lat, lon = card.get("lat"), card.get("lon")
+        if _in_bbox(lat, lon) and (
+            cur["lat"] is None
+            or cur["lon"] is None
+            or max(abs(float(lat) - cur["lat"]), abs(float(lon) - cur["lon"])) > CARD_COORD_TOL
+        ):
+            upd["lat"], upd["lon"] = float(lat), float(lon)
+        if not upd:
+            continue
+        for field in upd:
+            counts[field] = counts.get(field, 0) + 1
+        counts["rows"] = counts.get("rows", 0) + 1
+        merged = {**cur, **upd}
+        # Отпечаток дублей — как в upsert_listing: координаты вне Алматы в него не идут.
+        fp_source = merged if _in_bbox(merged["lat"], merged["lon"]) else {
+            **merged, "lat": None, "lon": None,
+        }
+        upd["fingerprint"] = listing_fingerprint(fp_source)
+        if "lat" in upd:
+            upd["coords_approx"] = _coords_approx(conn, cur["id"], upd["lat"], upd["lon"])
+        conn.execute(
+            f"UPDATE listings SET {', '.join(f'{k} = ?' for k in upd)} WHERE id = ?",
+            (*upd.values(), cur["id"]),
+        )
+    return counts
 
 
 def sweep(
@@ -631,15 +742,22 @@ def sweep(
     # fit_detail_caps после фазы выдачи с фактической её ценой.
     runs_history = recent_sweep_runs(limit=7, deal=deal, db_path=db_path)
     timings = estimate_timings(runs_history)
-    with get_conn(db_path) as conn:
-        # Бюджет тратят реальные очереди, а не потолки: очередь refresh при
-        # steady-пороге 45 дней может быть меньше пресетных 1200 — оценивать
-        # проход по потолку значило бы систематически завышать план.
-        refresh_queue_at_start = conn.execute(
-            "SELECT COUNT(*) FROM listings WHERE title IS NOT NULL AND is_active = 1 "
-            "AND julianday('now') - julianday(scraped_at) > ?",
-            (eff_stale_days,),
-        ).fetchone()[0]
+    # card_mode: refresh-очереди нет (want_refresh = 0) — полный проход по
+    # listings ради её размера не нужен. Остальная машинерия квот в этом режиме
+    # сознательно оставлена: квоты нулевые (окна пустые без запросов к базе),
+    # а замеренный сток шардов и sweep_shard_stats по-прежнему пишутся — на них
+    # опираются фолбэк стока и TVD, если вернётся путь через /a/show/.
+    refresh_queue_at_start = 0
+    if not card_mode:
+        with get_conn(db_path) as conn:
+            # Бюджет тратят реальные очереди, а не потолки: очередь refresh при
+            # steady-пороге 45 дней может быть меньше пресетных 1200 — оценивать
+            # проход по потолку значило бы систематически завышать план.
+            refresh_queue_at_start = conn.execute(
+                "SELECT COUNT(*) FROM listings WHERE title IS NOT NULL AND is_active = 1 "
+                "AND julianday('now') - julianday(scraped_at) > ?",
+                (eff_stale_days,),
+            ).fetchone()[0]
     want_refresh_q = min(want_refresh, refresh_queue_at_start)
     # Очередь новых к фазе деталей = старый backlog + СВЕЖИЕ сайтинги этого
     # прохода (приток из истории) — одним backlog'ом план занижался бы на
@@ -864,6 +982,7 @@ def sweep(
         # всегда). Цена и last_seen знакомых лотов обновляются ниже штатным
         # путём known_seen.
         new_count = 0
+        card_refresh: dict[str, int] = {}
         queue_after_map: int | None = None
         if card_mode:
             new_ids_set = set(new_ids)
@@ -873,18 +992,25 @@ def sweep(
                         "SELECT id FROM listings WHERE title IS NULL"
                     )
                 }
+            known_cards: dict[int, dict] = {}
             with get_conn(db_path) as conn:
                 for lid, listing in card_listings.items():
                     if lid not in new_ids_set and lid not in backlog_ids:
+                        known_cards[lid] = listing
                         continue
                     inherit_static(listing, address_lookup)
                     upsert_listing(listing, db_path, conn=conn, price_bounds=bounds)
                     new_count += 1
+                # Правки продавца у живых детальных строк (вместо refresh-очереди #102).
+                card_refresh = refresh_known_from_cards(conn, known_cards)
                 conn.commit()
                 queue_after_map = shard_backlog_count(conn)
             logger.info(
-                "Карта: заполнено карточек %s (из них новых %s), backlog %s → %s",
+                "Карта: заполнено карточек %s (из них новых %s), backlog %s → %s; "
+                "обновлено известных %s (%s)",
                 new_count, len(new_ids), len(backlog_ids), queue_after_map,
+                card_refresh.get("rows", 0),
+                ", ".join(f"{k} {v}" for k, v in card_refresh.items() if k != "rows") or "—",
             )
 
         # Очередь detail fetch — лоты с сайтингом, но без деталей
@@ -1509,6 +1635,7 @@ def sweep(
         # Провенанс прохода: map-карточки или старый путь /a/show/.
         "collector": collector,
         "cards_filled": new_count if card_mode else 0,
+        "cards_refreshed": card_refresh,
         "price_changes": price_changes,
         "delisted": delisted_count,
         "failed_shards": failed_shards,
